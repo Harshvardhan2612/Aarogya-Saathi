@@ -1,87 +1,88 @@
 import streamlit as st
-import google.generativeai as genai
+import pandas as pd
+from io import BytesIO
 from PIL import Image
-import json
-from ics import Calendar, Event
-from datetime import datetime, timedelta
+from gtts import gTTS
+from prescription_ai import read_prescription, translate, to_int
+from reminders import followup_ics, course_ics
+from warnings_db import warnings_for
 
-st.set_page_config(page_title="SwasthyaVani AI", page_icon="🏥", layout="wide")
-st.title("🏥 SwasthyaVani AI — Prescription Reader")
+st.set_page_config(page_title="Aarogya Saathi", page_icon="🏥", layout="wide")
+st.title("🏥 Aarogya Saathi")
+st.caption("Prototype. Always verify prescriptions with a doctor or pharmacist.")
 
-st.sidebar.header("🔑 Setup")
-api_key = st.sidebar.text_input("Enter Gemini API Key:", type="password").strip()
+api_key = st.sidebar.text_input("Gemini API key", type="password").strip()
+language = st.sidebar.selectbox("Instruction language", ["English", "Marathi", "Hindi"])
 
 if not api_key:
-    st.warning("👈 Paste your Gemini API key in the sidebar to begin.")
+    st.info("Paste your Gemini API key in the sidebar to begin.")
     st.stop()
 
-genai.configure(api_key=api_key)
+file = st.file_uploader("Upload a handwritten prescription", type=["jpg", "jpeg", "png"])
+if not file:
+    st.stop()
 
-uploaded = st.file_uploader("Upload a handwritten prescription", type=["jpg", "jpeg", "png"])
+image = Image.open(file)
+left, right = st.columns(2)
+with left:
+    st.image(image, use_container_width=True)
 
-if uploaded:
-    image = Image.open(uploaded)
-    col1, col2 = st.columns(2)
+if st.button("Read prescription", type="primary"):
+    with st.spinner("Reading prescription..."):
+        try:
+            st.session_state["rx"] = read_prescription(api_key, image)
+            st.session_state.pop("translated", None)
+        except Exception as e:
+            st.error(f"Could not read the prescription: {e}")
 
-    with col1:
-        st.image(image, caption="Uploaded prescription", use_container_width=True)
+rx = st.session_state.get("rx")
+if not rx:
+    st.stop()
 
-    with col2:
-        if st.button("Parse Prescription", type="primary"):
-            with st.spinner("Reading prescription..."):
-                try:
-                    prompt = """
-                    Read this handwritten prescription.
-                    Return ONLY raw JSON, no markdown, in this format:
-                    {
-                      "doctor_name": "string or null",
-                      "medicines": [
-                        {"name": "string", "dosage": "string", "timing": "string", "duration_days": 5}
-                      ],
-                      "follow_up_days": 7,
-                      "special_instructions": ["string"]
-                    }
-                    If any part is unreadable, write 'Unclear - Verify with Pharmacist' for that value.
-                    """
+with right:
+    st.subheader("Review and correct")
+    st.caption("Fix anything that looks wrong before creating reminders.")
+    doctor = st.text_input("Doctor", rx.get("doctor_name") or "")
+    meds = pd.DataFrame(rx.get("medicines", []),
+                        columns=["name", "dosage", "timing", "duration_days"])
+    edited = st.data_editor(meds, num_rows="dynamic")
+    followup_days = st.number_input("Follow-up in days", 0, 365,
+                                    value=to_int(rx.get("follow_up_days"), 7) or 7)
 
-                    model = genai.GenerativeModel("gemini-3.5-flash-lite")
-                    response = model.generate_content([prompt, image])
+    st.subheader("Precautions")
+    shown = False
+    for name in edited["name"].dropna():
+        for note in warnings_for(name):
+            st.warning(f"**{name}:** {note}")
+            shown = True
+    if not shown:
+        st.write("No precautions on file for these medicines.")
 
-                    clean = response.text.replace("```json", "").replace("```", "").strip()
-                    data = json.loads(clean)
+    st.subheader("Instructions")
+    lines = []
+    for _, row in edited.iterrows():
+        if str(row.get("name", "")).strip():
+            lines.append(f"{row['name']}: {row.get('dosage', '')}, timing {row.get('timing', '')}, "
+                         f"for {row.get('duration_days', '')} days.")
+    english_text = "\n".join(lines) or "No medicines listed."
+    st.write(english_text)
 
-                    st.success("Prescription read successfully.")
+    if language != "English":
+        if st.button(f"Translate to {language}"):
+            with st.spinner("Translating..."):
+                st.session_state["translated"] = translate(api_key, english_text, language)
+        translated = st.session_state.get("translated")
+        if translated:
+            st.write(translated)
+            tts = gTTS(translated, lang={"Marathi": "mr", "Hindi": "hi"}[language])
+            buf = BytesIO()
+            tts.write_to_fp(buf)
+            st.audio(buf.getvalue(), format="audio/mp3")
 
-                    if data.get("doctor_name"):
-                        st.info(f"**Doctor:** {data['doctor_name']}")
-
-                    st.write("### 💊 Medicines")
-                    for med in data.get("medicines", []):
-                        st.markdown(f"**{med.get('name', 'N/A')}** ({med.get('dosage', 'N/A')})")
-                        st.caption(f"Timing: {med.get('timing', 'N/A')} | Duration: {med.get('duration_days', 'N/A')} days")
-                        st.divider()
-
-                    if data.get("special_instructions"):
-                        st.write("### ⚠️ Special instructions")
-                        for item in data["special_instructions"]:
-                            st.write(f"- {item}")
-
-                    follow_up = data.get("follow_up_days")
-                    if follow_up:
-                        target = datetime.now() + timedelta(days=int(follow_up))
-                        st.success(f"Follow-up date: **{target.strftime('%d %B %Y')}**")
-
-                        cal = Calendar()
-                        ev = Event()
-                        ev.name = f"Doctor follow-up: {data.get('doctor_name') or 'Clinic'}"
-                        ev.begin = target.strftime("%Y-%m-%d 10:00:00")
-                        cal.events.add(ev)
-
-                        st.download_button("📥 Download reminder (.ics)", data=str(cal),
-                                           file_name="followup.ics", mime="text/calendar")
-
-                except Exception as err:
-                    st.error(f"Error: {err}")
-
-st.markdown("---")
-st.caption("Medical disclaimer: this is a prototype. Always verify prescriptions with a doctor or pharmacist.")
+    st.subheader("Calendar")
+    st.download_button("📥 Follow-up visit (.ics)",
+                       followup_ics(doctor, int(followup_days)),
+                       file_name="followup.ics", mime="text/calendar")
+    st.download_button("📥 Medicine schedule (.ics)",
+                       course_ics(edited),
+                       file_name="medicine_schedule.ics", mime="text/calendar")
